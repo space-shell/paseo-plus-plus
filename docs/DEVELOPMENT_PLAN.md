@@ -5,194 +5,133 @@ Assessed against [getpaseo/paseo](https://github.com/getpaseo/paseo) commit
 All `packages/...` paths below are in that repository; plugin-API behavior
 follows the v0.8+ plugin contract (`paseo.sh/docs/plugins/v0.8/reference`).
 
-Target client: the macOS desktop app. It is Electron (`packages/desktop`) and
-renders the `packages/app` web bundle, so web-only components are active there.
+Target client: the macOS desktop app (Electron, renders the `packages/app` web
+bundle). The daemon and plugin subprocess run on the daemon machine.
 
-## Feasibility summary
+## Focus: Slack-style scheduled send
 
-| # | Request | Plugin API | Upstream change | Verdict |
-|---|---------|------------|-----------------|---------|
-| 1 | PR number next to the GitHub icon in the session header | Cannot modify the built-in button; can add an *adjacent* header button showing `#123` | Trivial (~10 lines): data already fetched, discarded | Hybrid |
-| 2 | Linear parity with GitHub detection / quick links | Mostly feasible: attachment source, timeline link chips, Command Center action, composer pill | Optional: composer auto-attach for pasted URLs is not plugin-extensible | Plugin-first |
-| 3 | Hover preview on chat-outline markers shows time + content | Impossible (no rail API) | Small: content preview already exists; timestamp is in the payload, unused | Upstream only |
+Schedule a chat message for later delivery from the composer, choosing one of
+three triggers:
 
----
+1. when the provider's token/session limit has lifted,
+2. when all of the agent's sub-agents have completed,
+3. at a custom time (picker).
 
-## Feature 1 — PR number on the session-header GitHub button
+### Feasibility verdict
 
-### What exists today
+| Piece | Verdict | Evidence |
+|---|---|---|
+| Arrow attached to the built-in send button | **Not possible via plugin** — no API modifies composer chrome; no send-intercept hook (`server.before` covers only `agent.create`, `agent.session_open`, `workspace.create`) | `packages/plugin/src/client/contracts.ts:133-154` (full client surface) |
+| Reading the typed composer draft | **Not possible** — drafts are app-owned (`packages/app/src/stores/draft-store/`); message text must be typed in plugin UI or passed as `/schedule` args | |
+| Schedule UI in the composer | **Feasible** — `addComposerPill` per agent; pill `behavior: { kind: "popover", Content }` opens plugin UI next to Tasks/Subagents | `packages/plugin/src/client/buttons.ts:14-18,55-57` |
+| `/schedule <message>` command | **Feasible** — client slash command receives raw args, calls plugin RPC | reference → Client slash commands |
+| Server-side scheduler + delivery | **Feasible** — `server.handle` RPCs + `paseo.agents.ref(id).send(text)` | `packages/client/src/index.ts:364` |
+| Persistence across daemon restarts | **Feasible** — `server.registerSettings` (host-scoped, versioned, Zod) | `packages/plugin/src/server/contracts.ts:25-33` |
 
-- The button is `WorkspaceOpenInEditorButton`
-  (`packages/app/src/workspace/open-in-editor/button.tsx:83`), mounted icon-only
-  (`hideLabels`) in the workspace screen header
-  (`packages/app/src/screens/workspace/workspace-screen.tsx:3774-3781`).
-- It already runs `useCheckoutPrStatusQuery`
-  (`button.tsx:116-119`) but consumes only `resolvedForge` and discards
-  `status`. The PR-status payload contains `number`, `url`, `title`
-  (`packages/protocol/src/messages.ts:5293-5337`; `number` at 5298).
-- The forge target links to the branch tree URL
-  (`planner.ts:147-177`, `forge-url.ts:124-151`), not the PR.
+### Trigger mechanisms
 
-### Plugin path (workaround)
+**Token/session limit lifted.** `paseo.providers.listUsage()` (on `PaseoApi`,
+requires host feature `providerUsageList`, ≥0.1.98) returns per-provider
+windows with `usedPct`, `tone: "warning" | "danger"`, `resetsAt`, `runsOutAt`
+(`packages/protocol/src/messages.ts:6201-6246`). Poll; deliver when the
+provider's flagged set clears (and not before the earliest known `resetsAt`).
+If usage reporting is unavailable for the provider, keep waiting and surface
+"usage unknown" in the panel.
 
-- Plugins cannot alter built-in header chrome. `client.addHeaderButton`
-  (`packages/plugin/src/client/contracts.ts:143`,
-  `packages/plugin/src/client/buttons.ts:32-53`) adds a button **before** the
-  built-in actions on the workspace header's right side
-  (`public-docs/plugins/reference.md:1751+`), scoped to a `workspaceId`, with a
-  `{ update, remove }` handle for live relabel.
-- Design: per-workspace button with Lucide `GitPullRequest` icon and label
-  `#123` (icon-only in compact), `onPress` → `openExternalUrl(pr.url)`.
-- Data source: the SDK `PaseoApi` (`packages/client/src/index.ts:484`) has no
-  `checkoutPrStatus`. The plugin's server side resolves it itself:
-  `paseo.workspaces.ref(id)` → `workspaceDirectory`, then `gh pr view
-  --json number,url` in that cwd, falling back to `git remote get-url origin` +
-  branch + GitHub API for public repos. Cache with TTL; hide button when no PR.
+**All sub-agents completed.** Agent snapshots carry no `parentAgentId`
+(`messages.ts:811-842`), so children are detected from the parent's timeline:
+`paseo.agents.ref(id).timeline.refetch({ direction: "tail" })` → `tool_call`
+items with `detail.type === "sub_agent"` and `status: "running"`
+(`agent-types.ts:285-296`). Deliver when no sub-agent tool call is running and
+the parent agent `status` is not `"running"` (`agent-lifecycle.ts:1-6`). Poll
+every ~30s; also re-check on `agent.turn_ended` hooks.
 
-### Upstream path (clean fix)
+**Custom time.** Client computes the target instant; server arms a timer with
+drift re-check. Delivery additionally waits for agent idle (avoids steering a
+live turn) with a bypass timeout.
 
-- In `button.tsx`, when the primary target `source === "forge"` and the fetched
-  PR status has a `number`, render `#<number>` beside the brand icon (and/or
-  switch the forge target URL to the PR when one is open for the branch).
-  ~10 lines plus a test.
+### UX design
 
-## Feature 2 — Linear parity with GitHub issue/PR handling
+- Composer pill "Schedule" (Lucide `CalendarClock`), per agent, opening a
+  popover: multiline message `TextInput`, trigger chooser, quick chips
+  (+1h/+2h/tomorrow 09:00) plus `HH:MM` input for custom time.
+- `/schedule <time> <message>` slash command; time accepts `90m`/`2h`
+  (relative) or `HH:MM` (absolute today-or-tomorrow).
+- Agent-scoped panel "Scheduled messages" listing pending/delivered/failed
+  entries with cancel; ⌘K Command Center item opens it.
+- Scheduled rows live in the plugin settings store; a status line in the panel
+  explains each trigger's current wait state.
 
-### What exists today (GitHub)
+### Out of scope (would need upstream changes)
 
-GitHub behavior the user recognizes is three mechanisms, all app-core:
-
-1. Composer auto-attach: URLs in the draft that point at issues/PRs *of the
-   workspace repo* are detected (`packages/app/src/git/forge-refs.ts:27-62`,
-   grammar per forge at `forges/github.ts:90-93`) and auto-added as
-   attachments (`packages/app/src/composer/forge-auto-attach.ts`).
-   **Registry-driven and not extensible by plugins.**
-2. Explicit "Add issue or PR" picker (`composer/index.tsx:2124-2134`) via
-   `forge.search` RPC.
-3. Chat linkify: any bare URL in rendered markdown is clickable
-   (`markdown-parser.ts:17-18`, `assistant-file-links/link.tsx:28`) and opens
-   externally — so full `linear.app` URLs in chat **already work**.
-
-Linear has zero built-in support. `plugin-examples/linear` in the repo is an
-attachment source only (picker + pill that opens the URL).
-
-### Plugin plan (feasible)
-
-1. **Attachment source** — port `plugin-examples/linear` (`shared/issues.ts`,
-   `server/linear.ts`: GraphQL search, `LINEAR_API_KEY` env). Gives the
-   composer picker and a pill that opens the ticket.
-2. **Timeline link chips** — `addTimelineTransformer` querying
-   `user_message` (whitelisted; `app/src/plugins/evaluate.ts:42-50`) matches
-   `linear.app` URLs and `<TEAM>-<number>` identifiers in `text`;
-   `addTimelineRenderer` renders the message text plus `Pressable` chips that
-   call `openExternalUrl`. Constraints verified:
-   - Transformed output must be `type: "plugin"` items
-     (`app/src/plugins/timeline/model.ts:53`) — the transformer **replaces**
-   the row; there is no keep-original-and-append. The plugin re-renders the
-   message text itself (plain text for user messages; safe).
-   - The projected `user_message` carries only
-     `text/messageId/clientMessageId` (`app/src/plugins/timeline/projection.ts:47-53`)
-     — built-in attachment pills would be lost on a replaced row. Mitigation:
-     only transform messages containing Linear refs; the intersection with
-     attachment-bearing messages is small, and the chip row will include the
-     attached Linear snapshot text where identifiable.
-   - Renderer props include `theme`, `layout`, `timestamp`, but **not**
-     `navigation` (`plugin/src/client/contracts.ts:212-221`) — use
-     `openExternalUrl` from `@getpaseo/plugin/client`, not the workspace
-     browser.
-   - Identifier→URL mapping needs the team key config (e.g. `ENG-123` →
-   `https://linear.app/<org>/team/ENG-123`); settings screen via
-   `defineSettings` + `addSettingsScreen`, or derive from pasted URLs.
-3. **Quick action** — `addCommandCenterItem` with `context: "agent"`
-   ("Open Linear ticket…") plus an `addComposerPill` per agent. The server
-   tracks the latest Linear refs per agent by scanning
-   `agent.turn_ended` timelines (`latestOutputText` pattern from
-   `plugin-examples/lifecycle-actions`) and also supports on-demand scans via
-   `paseo.agents.ref(id).timeline.refetch()`
-   (`packages/client/src/index.ts:323-337` — SDK-verified). The item opens a
-   popover listing detected tickets → `openExternalUrl`.
-4. **Assistant messages**: `assistant_message` is transformable, but replacing
-   streaming markdown rows with plugin rows risks regressions
-   (`phase: "streaming"`, markdown re-render). Phase 2 decision; default off.
-
-### Not achievable in a plugin
-
-- Auto-attach of pasted Linear URLs in the composer draft (built-in forge
-  registry only). Upstream option: generalize `forge-auto-attach` to accept
-  plugin attachment sources, or add Linear to the forge/attachment registry.
-
-## Feature 3 — Chat-outline hover preview: time + content
-
-### What exists today
-
-- The feature is the **chat outline** rail, web/desktop-only
-  (`packages/app/src/agent-stream/chat-outline/rail.web.tsx`; native stub at
-  `rail.tsx`). Active on the macOS Electron client when the panel is ≥918px
-  wide and ≥2 prompts exist.
-- Hover already shows a 2-line preview bubble with the first 120 chars of the
-  user message (`rail.web.tsx:176-182`; preview built server-side in
-  `packages/server/src/server/agent/timeline-prompt-index.ts:3-22`).
-- Each prompt in the payload also carries `timestamp`
-  (`packages/protocol/src/messages.ts:4647-4662`) — **unused by the rail**.
-
-### Verdict
-
-- No plugin API touches the rail (the full `PluginClientContext` surface is
-  `packages/plugin/src/client/contracts.ts:133-154`; nothing targets the
-  outline).
-- Upstream fix is small: format `prompt.timestamp` and prepend it in the
-  preview bubble (`rail.web.tsx:176-182`) using the app's existing date
-  formatters; update `label` at `rail.web.tsx:96` and the e2e helper
-  (`e2e/support/helpers/chat-outline.ts`) if needed.
-
----
+- Modifying the built-in send button or capturing the composer draft
+  (app-core composer changes in `packages/app`).
 
 ## Repository layout
 
 ```
 paseo-plus-plus/
   flake.nix            # NixOS devshell (nodejs_22, tsls)
-  docs/                # this plan, upstream patch notes
-  plugin/              # the Paseo plugin (paseo plugin install ./plugin)
-    paseo-plugin.json  # id: ui-plus, requirements.paseo >=0.8.0
-    index.client.tsx
-    index.server.ts
+  docs/                # this plan
+  plugin/              # Paseo plugin, id: plusplus
+    paseo-plugin.json
+    index.client.tsx   # pill, slash command, panel, command center item
+    index.server.ts    # RPC handlers + scheduler wiring
     client/ server/ shared/
-  upstream/            # notes + branches for getpaseo/paseo PRs (optional)
 ```
 
 ## Milestones
 
 | M | Scope | Exit criteria |
 |---|-------|---------------|
-| 0 | Scaffold: `paseo plugin init`, flake devshell, typecheck green | `npm run typecheck` passes; `paseo plugin install` reaches `running` |
-| 1 | Linear attachment source (port example; key via settings/env) | Picker search + attach + pill opens ticket on macOS app |
-| 2 | Linear timeline chips: transformer + renderer for `user_message` | Chips render in history + live, streaming unaffected, theme/compact audit passes |
-| 3 | Linear quick actions: server ref tracking + Command Center item + composer pill | ⌘K action opens latest detected ticket; popover lists all |
-| 4 | PR-number header button: `addHeaderButton` + server `gh`/API resolution | Button shows `#123` for a PR branch, hides otherwise, updates on branch change |
-| 5 | Upstream PRs to getpaseo/paseo: (a) PR-number label in `button.tsx`, (b) outline timestamp, (c) optional auto-attach generalization | PRs opened from a fork of `9760292` |
+| 0 | Scaffold via `paseo plugin init`, manifest id `plusplus`, typecheck green | `npm run typecheck` passes |
+| 1 | Shared contracts + server scheduler core with `custom_time`, persistence, delivery | `/schedule 1m ping` delivers; queue survives `paseo plugin reload` |
+| 2 | `limit_lifted` trigger via `providers.listUsage()` polling | Schedules fire when a flagged window clears |
+| 3 | `subagents_done` trigger via timeline scan + turn hooks | Fires when children finish and parent idles |
+| 4 | Composer pill popover + agent panel + Command Center item | Full UX on macOS app, light/dark + compact audit |
+| 5 | Install on the local daemon, end-to-end verification | `paseo plugin ls` → `running`; live checks |
 
 ## Risks
 
-- Paseo is on a 0.11 beta; pin `requirements.paseo` and re-verify APIs
-  (`addHeaderButton`, transformer whitelist) on upgrades.
-- `addHeaderButton` overflow: only 1 button visible compact / 3 wide
-  (`app/src/plugins/buttons/view.tsx:574-576`); the PR button may land in the
-  overflow menu on narrow windows.
-- `gh` may be absent/unauthenticated on the daemon machine; the GitHub-API
-  fallback only covers public repos.
-- Replaced `user_message` rows lose built-in attachment pills (rare
-  intersection; documented tradeoff).
-- Plugin timeline rows appended daemon-side do not survive daemon restart
-  (in-memory only) — irrelevant if we stick to transformers.
+- `providers.listUsage` needs host ≥0.1.98 and per-provider usage support;
+  otherwise `limit_lifted` degrades to "waiting, usage unknown".
+- Timeline `sub_agent` detection depends on providers emitting sub-agent tool
+  calls (Claude Code/Codex do); ACP providers may not.
+- `send()` while a turn is active steers the running turn; delivery waits for
+  idle with a 10-minute bypass.
+- Plugin subprocess stop (reload/disable/daemon shutdown) clears in-memory
+  timers; pending schedules re-arm from settings on next start. Missed
+  `custom_time` deadlines deliver on re-arm.
 
 ## Verification (every milestone)
 
 1. `npm run typecheck` in `plugin/`.
-2. `paseo plugin install` / `paseo plugin reload ui-plus`; `paseo plugin ls`
-   shows `running`.
-3. macOS app: ⌘K for Command Center, `/` for slash context, hover/compact
-   checks, light+dark theme audit (`theme.colors` only).
-4. `rg -n "document\.|window\.|localStorage|navigator\.|<[a-z]+[ >]|className=|onClick=" client/`
-   inside `plugin/` must be clean.
-5. `paseo plugin logs ui-plus` for server-side errors.
+2. `paseo plugin install ./plugin` / `paseo plugin reload plusplus`;
+   `paseo plugin ls` shows `running`; `paseo plugin logs plusplus` clean.
+3. macOS app: pill in composer track, popover works with keyboard, ⌘K item,
+   panel renders in light/dark, compact layout checked.
+4. `rg -n "document\.|window\.|localStorage|navigator\.|<[a-z]+[ >]|className=|onClick=" plugin/client/`
+   must be clean.
+
+---
+
+## Parked research (previous scope)
+
+Earlier feasibility work on three UI features, kept for reference:
+
+1. **PR number on the session-header GitHub button** — built-in button
+   `WorkspaceOpenInEditorButton` already fetches PR status and discards
+   `status.number` (`packages/app/src/workspace/open-in-editor/button.tsx:116-119`,
+   `messages.ts:5298`); upstream fix ~10 lines. Plugin alternative:
+   `addHeaderButton` adjacent button resolved via server-side `gh`/GitHub API
+   (no `checkoutPrStatus` on `PaseoApi`).
+2. **Linear parity** — no built-in Linear support; `plugin-examples/linear` is
+   an attachment source only. Feasible: attachment source + timeline
+   transformer/renderer chips on `user_message` (transformer *replaces* rows —
+   `app/src/plugins/timeline/model.ts:53`; projected items carry text only)
+   + Command Center action + composer pill. Composer auto-attach of pasted
+   URLs is not plugin-extensible (forge registry is app-core).
+3. **Chat-outline hover preview** — rail already shows a 120-char preview;
+   `timestamp` is in the payload and unused
+   (`packages/app/src/agent-stream/chat-outline/rail.web.tsx:176-182`). No
+   plugin API touches the rail; upstream fix is small.
