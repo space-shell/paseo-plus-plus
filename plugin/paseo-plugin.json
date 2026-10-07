@@ -1,0 +1,7 @@
+{
+  "id": "plusplus",
+  "description": "Slack-style scheduled send: deliver a message when the token limit lifts, when sub-agents finish, or at a custom time",
+  "requirements": {
+    "paseo": ">=0.8.0"
+  }
+}
