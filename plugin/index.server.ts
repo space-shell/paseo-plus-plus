@@ -26,10 +26,10 @@ export default function contribute(server: PluginServerContext) {
     return scheduler.cancel(input);
   });
 
-  const removeTurnHook = server.on("agent.turn_ended", (_event, { paseo }) => {
+  const removeTurnHook = server.addHook("agent.turn.after", async (_event, { paseo }) => {
     notePaseo(paseo);
   });
-  const removeCreatedHook = server.on("agent.created", (_event, { paseo }) => {
+  const removeCreatedHook = server.addHook("agent.create.after", async (_event, { paseo }) => {
     notePaseo(paseo);
   });
 
