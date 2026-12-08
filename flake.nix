@@ -17,12 +17,13 @@
         nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
     in
     {
-      devShells = forAllSystems (pkgs:
-        pkgs.mkShell {
+      devShells = forAllSystems (pkgs: {
+        default = pkgs.mkShell {
           packages = [
             pkgs.nodejs_22
-            pkgs.nodePackages.typescript-language-server
+            pkgs.typescript-language-server
           ];
-        });
+        };
+      });
     };
 }
