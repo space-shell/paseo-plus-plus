@@ -90,6 +90,9 @@ export class Scheduler {
   async cancel(input: RpcInput<typeof cancelScheduleRpc>): Promise<{ schedule: Schedule }> {
     const entry = this.managed.get(input.id);
     if (!entry) throw new Error("Schedule not found");
+    if (entry.schedule.status !== "pending") {
+      throw new Error(`Cannot cancel a schedule with status "${entry.schedule.status}"`);
+    }
     entry.controller.abort();
     entry.schedule = {
       ...entry.schedule,
