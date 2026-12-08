@@ -1,7 +1,11 @@
-import type { PluginClientContext } from "@getpaseo/plugin/client";
+import type {
+  PluginButton,
+  PluginButtonRegistration,
+  PluginClientContext,
+} from "@getpaseo/plugin/client";
 import { SchedulePopover } from "./client/schedule-popover";
 import { ScheduledMessagesPanel } from "./client/panel";
-import { formatRelative, parseScheduleArgs } from "./client/time";
+import { parseScheduleArgs } from "./client/time";
 import { createScheduleRpc } from "./shared/schedule";
 
 export default function contribute(client: PluginClientContext) {
@@ -19,8 +23,8 @@ export default function contribute(client: PluginClientContext) {
     icon: "CalendarClock",
     keywords: ["schedule", "send later", "plusplus"],
     context: "agent",
-    onSelect({ openPanel }) {
-      openPanel("scheduled-messages");
+    onSelect({ workspaceLayout }) {
+      workspaceLayout.open({ panelId: "scheduled-messages" });
     },
   });
 
@@ -43,29 +47,82 @@ export default function contribute(client: PluginClientContext) {
     },
   });
 
-  const pills = new Map<string, () => void>();
-  const unsubscribe = client.paseo.agents.subscribe((update) => {
-    if (update.kind !== "upsert" || !update.agent.workspaceId) return;
-    const { id: agentId, workspaceId } = update.agent;
-    pills.get(agentId)?.();
+  const pills = new Map<string, PluginButtonRegistration>();
+
+  function upsertPill(agentId: string, workspaceId: string): void {
+    const button: PluginButton = {
+      title: "Schedule message",
+      icon: "CalendarClock",
+      label: "Schedule",
+      behavior: { kind: "popover", Content: SchedulePopover },
+    };
+    const existing = pills.get(agentId);
+    if (existing) {
+      existing.update(button);
+      return;
+    }
     pills.set(
       agentId,
-      client.addComposerPill({
-        id: "schedule",
-        workspaceId,
-        agentId,
-        button: {
-          title: "Schedule message",
-          icon: "CalendarClock",
-          label: "Schedule",
-          behavior: { kind: "popover", Content: SchedulePopover },
-        },
-      }).remove,
+      client.addComposerPill({ id: "schedule", workspaceId, agentId, button }),
     );
-  });
+  }
+
+  function removePill(agentId: string): void {
+    pills.get(agentId)?.remove();
+    pills.delete(agentId);
+  }
+
+  function syncPills(
+    entries: ReadonlyArray<{ agent: { id: string; workspaceId?: string | null } }>,
+  ): void {
+    const seen = new Set<string>();
+    for (const { agent } of entries) {
+      if (!agent.workspaceId) continue;
+      seen.add(agent.id);
+      upsertPill(agent.id, agent.workspaceId);
+    }
+    for (const agentId of [...pills.keys()]) {
+      if (!seen.has(agentId)) removePill(agentId);
+    }
+  }
+
+  // Pills follow the agent directory through an owned list subscription. A bare
+  // `paseo.agents.subscribe()` only attaches a passive local listener and never
+  // requests data, so pills would never register for agents that already exist.
+  let releaseSubscription: (() => void) | null = null;
+  void client.paseo.agents
+    .list({ filter: { includeArchived: false }, subscribe: {} })
+    .then((directory) => {
+      const unsubscribe = directory.subscription.subscribe({
+        snapshot({ entries }) {
+          syncPills(entries);
+        },
+        update(message) {
+          if (message.type !== "agent_update") return;
+          const update = message.payload;
+          if (update.kind === "upsert" && update.agent.workspaceId) {
+            upsertPill(update.agent.id, update.agent.workspaceId);
+          } else if (update.kind === "remove") {
+            removePill(update.agentId);
+          }
+        },
+        error(error) {
+          console.error("[plusplus] agent directory subscription failed:", error);
+        },
+      });
+      releaseSubscription = () => {
+        unsubscribe();
+        void directory.subscription.release();
+      };
+    })
+    .catch((error) => {
+      console.error("[plusplus] could not subscribe to the agent directory:", error);
+    });
 
   return () => {
-    unsubscribe();
-    for (const remove of pills.values()) remove();
+    releaseSubscription?.();
+    releaseSubscription = null;
+    for (const pill of pills.values()) pill.remove();
+    pills.clear();
   };
 }
