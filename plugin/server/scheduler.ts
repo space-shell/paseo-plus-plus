@@ -32,7 +32,6 @@ export class Scheduler {
   async start(): Promise<void> {
     const stored = await this.store.load();
     for (const schedule of stored) {
-      if (schedule.status !== "pending") continue;
       this.managed.set(schedule.id, {
         schedule,
         controller: new AbortController(),
@@ -45,6 +44,7 @@ export class Scheduler {
     if (this.armed) return;
     this.armed = true;
     for (const entry of this.managed.values()) {
+      if (entry.schedule.status !== "pending") continue;
       void this.run(entry);
     }
   }
