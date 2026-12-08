@@ -1,8 +1,4 @@
-import type {
-  PluginButton,
-  PluginButtonRegistration,
-  PluginClientContext,
-} from "@getpaseo/plugin/client";
+import type { PluginButtonRegistration, PluginClientContext } from "@getpaseo/plugin/client";
 import { SchedulePopover } from "./client/schedule-popover";
 import { ScheduledMessagesPanel } from "./client/panel";
 import { parseScheduleArgs } from "./client/time";
@@ -50,20 +46,23 @@ export default function contribute(client: PluginClientContext) {
   const pills = new Map<string, PluginButtonRegistration>();
 
   function upsertPill(agentId: string, workspaceId: string): void {
-    const button: PluginButton = {
-      title: "Schedule message",
-      icon: "CalendarClock",
-      label: "Schedule",
-      behavior: { kind: "popover", Content: SchedulePopover },
-    };
-    const existing = pills.get(agentId);
-    if (existing) {
-      existing.update(button);
-      return;
-    }
+    // The button is static, so an existing pill never needs updating; re-pushing
+    // it on every agent update re-renders the composer track and destabilizes
+    // open popovers (observed as a duplicated unanchored popover at 0,0).
+    if (pills.has(agentId)) return;
     pills.set(
       agentId,
-      client.addComposerPill({ id: "schedule", workspaceId, agentId, button }),
+      client.addComposerPill({
+        id: "schedule",
+        workspaceId,
+        agentId,
+        button: {
+          title: "Schedule message",
+          icon: "CalendarClock",
+          label: "Schedule",
+          behavior: { kind: "popover", Content: SchedulePopover },
+        },
+      }),
     );
   }
 
